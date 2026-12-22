@@ -9,7 +9,6 @@ pub mod domain;
 pub mod error;
 pub mod gef;
 pub mod ifc;
-pub mod ifcgis;
 pub mod layers;
 pub mod pdf;
 pub mod plot;

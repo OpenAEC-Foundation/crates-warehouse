@@ -1,9 +1,10 @@
 //! `.ifcgis` — Open GEO Studio project file format.
 //!
-//! **Wire-format = IFCX (IFC5 alpha).** On disk, an `.ifcgis` is a real
-//! IFCX JSON document: an IFC4x3-style header followed by a flat `data`
-//! array of IFC entities (`type` + `GlobalId` + IFC attributes), cross-
-//! linked via `#id` reference strings.
+//! **Wire-format = IFCX (IFC5 alpha).** On disk, an `.ifcgis` is an
+//! `ifcx_alpha` document: `header`, `imports`, `schemas` and a flat `data`
+//! array of nodes with a `path`, `children` and `attributes`. Names follow
+//! the shared OpenAEC schema (github.com/OpenAEC-Foundation/ifcx-schema);
+//! what only this program needs is called `openaec::geotechniek::…`.
 //!
 //! The internal app-state is still the rich `ProjectFile` struct so the
 //! rest of the codebase doesn't have to think in IFC entities. Conversion
@@ -12,17 +13,12 @@
 //! * [`to_ifcx_json`] — `ProjectFile` → IFCX JSON string
 //! * [`from_ifcx_json`] — IFCX JSON string → `ProjectFile`
 //!
-//! [`save_full`] always writes IFCX. [`load`] sniffs the input: a top-
-//! level `data` array (or an IFC4X3 `schemaIdentifiers` entry) routes to
-//! IFCX parsing; legacy `ifcgis-0.1/0.2/0.3` files still load via the
-//! original schema for forward-compat with existing user files.
+//! The complete project sits in `openaec::geotechniek::projectFile` on the
+//! project node, so reopening loses nothing. Next to it the CPTs, borings,
+//! georeference and drawing are written in shared names for other programs.
 //!
-//! For pragmatism we don't pretend to implement the full IFC4x3 schema:
-//! when an IFC class isn't a perfect fit (geotechnical strata, GIS layers,
-//! drawing markers) we fall back to `IfcAnnotation` / `IfcProxy` plus a
-//! property-set carrying the original payload — documented per call site.
-//! The structural conformance (header + data + typed entities + `#id`
-//! references) is the contract, not 1:1 IFC-spec strictness.
+//! [`load`] also reads files from before this layout: IFCX with the project
+//! in `header.metadata.openGeoStudio`, and plain `ifcgis-0.x` JSON.
 //!
 //! File extension: `.ifcgis`
 //! Media type: `application/x.ifcgis+json`
@@ -30,6 +26,7 @@
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 
 use crate::domain::Cpt;
 use crate::error::CptError;
@@ -524,6 +521,9 @@ pub fn load(text: &str) -> Result<ProjectFile, CptError> {
 /// a stray top-level `data` field.
 fn looks_like_ifcx(raw: &Value) -> bool {
     let Some(obj) = raw.as_object() else { return false };
+    if embedded_project(raw).is_some() {
+        return true;
+    }
     // Strong signal: header.schemaIdentifiers contains "IFC4X3..." or
     // "IFCX..." → definitely IFCX shape.
     if let Some(hdr) = obj.get("header").and_then(|h| h.as_object()) {
@@ -559,455 +559,257 @@ fn looks_like_ifcx(raw: &Value) -> bool {
 // IFCX (IFC5 alpha) wire-format
 // ────────────────────────────────────────────────────────────────────
 
-/// The IFC4x3 schema identifier we advertise. Real IFC tooling reads
-/// this to choose its property dictionary.
-const IFC_SCHEMA: &str = "IFC4X3_ADD2";
-/// IFCX writer signature — bumped when the mapping changes meaningfully.
-const PREPROCESSOR_VERSION: &str = "Open Geotechniek Studio 0.3 (IFCX writer)";
-/// Stable namespace seed for v5 GUIDs. Prefix every seed with this so a
-/// project_title="X" never collides with a cpt id="X".
-const GUID_NAMESPACE: &str = "open-geotechniek-studio/v1";
+/// Release of the shared schema that written files refer to.
+const SCHEMA_IMPORT: &str =
+    "https://github.com/OpenAEC-Foundation/ifcx-schema/releases/download/v2026.52.1/openaec.ifcx";
+/// Definitions of names that are not in that release yet. Source: `parts/`
+/// in the schema repository; change them there first.
+const SCHEMAS: &str = include_str!("ifcx_schemas.json");
+const IFC_CLASS_URI: &str = "https://identifier.buildingsmart.org/uri/buildingsmart/ifc/4.3/class/";
+/// Attribute on the project node that holds the complete project.
+pub const PROJECT_FILE: &str = "openaec::geotechniek::projectFile";
 
-// ─── reference-id helpers ───────────────────────────────────────────
-//
-// IFCX cross-links entities via `#id` strings (STEP convention, JSON
-// flavour). We assign stable ids per category so the output is
-// reproducible: project=#project, site=#site, units=#units, ctx3d=
-// #ctx-3d, etc. Per-CPT/Bore/layer ids use the entity's user id as
-// suffix to stay readable for humans diffing files in git.
-
-fn ref_id(prefix: &str, key: &str) -> String {
-    // Slugify the key so the resulting id stays valid in JSON & on
-    // disk — strip everything that isn't [A-Za-z0-9_-].
-    let clean: String = key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
+/// The complete project as stored in an IFCX file, or `None` when the file
+/// does not come from Open Geotechniek Studio. Reads the current place and
+/// the older one in the header.
+pub fn embedded_project(raw: &Value) -> Option<&Value> {
+    raw.get("data")
+        .and_then(Value::as_array)
+        .and_then(|data| {
+            data.iter()
+                .rev()
+                .find_map(|e| e.get("attributes")?.get(PROJECT_FILE)?.get("content"))
         })
-        .collect();
-    format!("#{prefix}-{clean}")
+        .or_else(|| raw.pointer("/header/metadata/openGeoStudio"))
+}
+
+/// Mutable access to the stored project, to keep fields this crate doesn't know.
+pub fn embedded_project_mut(raw: &mut Value) -> Option<&mut Value> {
+    let data = raw.get_mut("data")?.as_array_mut()?;
+    data.iter_mut()
+        .rev()
+        .find_map(|e| e.get_mut("attributes")?.get_mut(PROJECT_FILE)?.get_mut("content"))
+}
+
+/// Deterministic UUID (version 8) from a text. The same algorithm and seeds
+/// as the IFCX export of the app, so both files give an object the same path.
+fn stable_uuid(seed: &str) -> String {
+    let mut hex = String::with_capacity(32);
+    for round in 0u32..4 {
+        let mut h = 0x811c_9dc5u32 ^ round.wrapping_mul(0x9e37_79b9);
+        for unit in format!("{round}:{seed}").encode_utf16() {
+            h = (h ^ u32::from(unit)).wrapping_mul(0x0100_0193);
+        }
+        hex.push_str(&format!("{h:08x}"));
+    }
+    let variant = (u8::from_str_radix(&hex[16..17], 16).unwrap_or(0) & 0x3) | 0x8;
+    let v = format!("{}8{}{variant:x}{}", &hex[..12], &hex[13..16], &hex[17..]);
+    format!("{}-{}-{}-{}-{}", &v[..8], &v[8..12], &v[12..16], &v[16..20], &v[20..])
+}
+
+/// Child name without spaces or characters that could be read as a path.
+fn child_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            out.push(c);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let out = out.trim_matches('_');
+    if out.is_empty() { "item".into() } else { out.into() }
+}
+
+/// Adds a child under a name that is not taken yet.
+fn add_child(children: &mut BTreeMap<String, String>, name: &str, path: &str) {
+    let base = child_name(name);
+    let mut key = base.clone();
+    let mut n = 2;
+    while children.contains_key(&key) {
+        key = format!("{base}_{n}");
+        n += 1;
+    }
+    children.insert(key, path.to_string());
+}
+
+fn ifc_class(code: &str) -> Value {
+    json!({ "code": code, "uri": format!("{IFC_CLASS_URI}{code}") })
+}
+
+fn r3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// Only the fields that have a value: an empty optional field is left out.
+fn filled(fields: &[(&str, &str)]) -> Value {
+    Value::Object(
+        fields
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| (k.to_string(), json!(v)))
+            .collect(),
+    )
 }
 
 /// Convert a [`ProjectFile`] into an IFCX (IFC5 alpha) JSON string.
-///
-/// Output shape:
-/// ```json
-/// {
-///   "header": { /* IFC4x3-style metadata */ },
-///   "data":   [ /* flat array of IFC entities */ ]
-/// }
-/// ```
-///
-/// The legacy `ifcgis-0.3` payload is also embedded verbatim under
-/// `metadata.openGeoStudio` in the header — this is what
-/// [`from_ifcx_json`] uses to round-trip the rich `ProjectFile` back
-/// without lossy IFC re-interpretation. (Pure IFC consumers ignore
-/// unknown header keys, so this is harmless.)
 pub fn to_ifcx_json(file: &ProjectFile) -> Result<String, CptError> {
+    let content = serde_json::to_value(file)
+        .map_err(|e| CptError::InvalidGef(format!("ifcgis project: {e}")))?;
+    let info = &file.project;
+    let path = |key: &str| stable_uuid(&format!("ogs:{}:{}:{key}", info.title, info.project_number));
+    let title = if info.title.is_empty() { "Project" } else { info.title.as_str() };
+    let (root, project, site) = (path("root"), path("project"), path("site"));
     let mut data: Vec<Value> = Vec::new();
+    let mut in_site: BTreeMap<String, String> = BTreeMap::new();
 
-    // ─── IfcProject ─────────────────────────────────────────────
-    let proj_guid = ifc_guid(&format!("{GUID_NAMESPACE}:project:{}", file.project.title));
-    let owner_ref = ref_id("ownerhistory", "default");
-    let ctx_3d_ref = ref_id("ctx", "3d");
-    let ctx_2d_ref = ref_id("ctx", "2d");
-    let units_ref = ref_id("units", "default");
+    data.push(json!({ "path": root, "children": { child_name(title): project } }));
     data.push(json!({
-        "type": "IfcProject",
-        "id": "#project",
-        "GlobalId": proj_guid,
-        "Name": file.project.title,
-        "Description": file.project.client,
-        "LongName": file.project.location,
-        "Phase": "Ontwerp",
-        "ObjectType": "OpenGeoProject",
-        "OwnerHistory": owner_ref,
-        "RepresentationContexts": [ctx_3d_ref, ctx_2d_ref],
-        "UnitsInContext": units_ref,
-    }));
-
-    // ─── IfcOwnerHistory (minimal) ──────────────────────────────
-    data.push(json!({
-        "type": "IfcOwnerHistory",
-        "id": "#ownerhistory-default",
-        "OwningUser": file.project.author,
-        "OwningApplication": "Open Geotechniek Studio",
-        "ChangeAction": "ADDED",
-        "CreationDate": file.header.timestamp,
+        "path": project,
+        "children": { "Site": site },
+        "attributes": {
+            "bsi::ifc::class": ifc_class("IfcProject"),
+            "bsi::ifc::prop::Name": title,
+            "openaec::project::metadata": filled(&[
+                ("name", &info.title), ("number", &info.project_number), ("client", &info.client), ("author", &info.author),
+            ]),
+            "openaec::geotechniek::project": filled(&[("location", &info.location), ("date", &info.date.to_string())]),
+            PROJECT_FILE: {
+                "format": file.header.schema,
+                "program": file.header.originating_system,
+                "savedAt": file.header.timestamp,
+                "content": content,
+            },
+        },
     }));
 
-    // ─── IfcUnitAssignment + IfcSIUnit(s) ───────────────────────
-    let unit_len_ref = ref_id("unit", "length");
-    let unit_pres_ref = ref_id("unit", "pressure");
-    let unit_plane_ref = ref_id("unit", "plane");
-    data.push(json!({
-        "type": "IfcUnitAssignment",
-        "id": "#units-default",
-        "Units": [unit_len_ref, unit_pres_ref, unit_plane_ref],
-    }));
-    data.push(json!({
-        "type": "IfcSIUnit",
-        "id": "#unit-length",
-        "UnitType": "LENGTHUNIT",
-        "Name": "METRE",
-    }));
-    data.push(json!({
-        "type": "IfcSIUnit",
-        "id": "#unit-pressure",
-        "UnitType": "PRESSUREUNIT",
-        "Prefix": "MEGA",
-        "Name": "PASCAL",
-    }));
-    data.push(json!({
-        "type": "IfcSIUnit",
-        "id": "#unit-plane",
-        "UnitType": "PLANEANGLEUNIT",
-        "Name": "RADIAN",
-    }));
-
-    // ─── IfcGeometricRepresentationContext (Model / Plan) ───────
-    data.push(json!({
-        "type": "IfcGeometricRepresentationContext",
-        "id": "#ctx-3d",
-        "ContextIdentifier": "Model",
-        "ContextType": "Model",
-        "CoordinateSpaceDimension": 3,
-        "Precision": 1.0e-5,
-    }));
-    data.push(json!({
-        "type": "IfcGeometricRepresentationContext",
-        "id": "#ctx-2d",
-        "ContextIdentifier": "Plan",
-        "ContextType": "Plan",
-        "CoordinateSpaceDimension": 2,
-        "Precision": 1.0e-5,
-    }));
-
-    // ─── IfcProjectedCRS + IfcMapConversion ─────────────────────
-    let crs = &file.crs;
-    let crs_ref = ref_id("crs", &format!("epsg-{}", crs.epsg));
-    data.push(json!({
-        "type": "IfcProjectedCRS",
-        "id": crs_ref.trim_start_matches('#'),
-        "Name": format!("EPSG:{}", crs.epsg),
-        "Description": crs.name,
-        "GeodeticDatum": "Amersfoort",
-        "MapProjection": "RD New",
-        "MapUnit": unit_len_ref,
-    }));
-    data.push(json!({
-        "type": "IfcMapConversion",
-        "id": "#mapconv-site",
-        "SourceCRS": ctx_3d_ref,
-        "TargetCRS": crs_ref,
-        "Eastings": 0.0,
-        "Northings": 0.0,
-        "OrthogonalHeight": 0.0,
-        "XAxisAbscissa": 1.0,
-        "XAxisOrdinate": 0.0,
-        "Scale": 1.0,
-    }));
-
-    // ─── IfcSite + IfcPostalAddress ─────────────────────────────
-    let site_guid = ifc_guid(&format!("{GUID_NAMESPACE}:site:{}", file.project.location));
-    let addr_ref = ref_id("addr", "site");
-    let (ref_lat, ref_lon) = file
-        .gis
-        .as_ref()
-        .and_then(|g| g.center.as_ref())
-        .map(|c| (c.lat, c.lon))
-        .unwrap_or((52.0, 5.0));
-    data.push(json!({
-        "type": "IfcSite",
-        "id": "#site",
-        "GlobalId": site_guid,
-        "Name": "Projectsite",
-        "Description": file.project.location,
-        "CompositionType": "ELEMENT",
-        "RefLatitude": decimal_degrees_to_dms(ref_lat),
-        "RefLongitude": decimal_degrees_to_dms(ref_lon),
-        "RefElevation": 0.0,
-        "SiteAddress": addr_ref,
-    }));
-    data.push(json!({
-        "type": "IfcPostalAddress",
-        "id": "#addr-site",
-        "Purpose": "SITE",
-        "AddressLines": [file.project.location.clone()],
-        "Town": file.project.location,
-        "Country": "Nederland",
-    }));
-
-    // ─── IfcBorehole per CPT ────────────────────────────────────
-    //
-    // IFC4x3 has IfcBorehole with PredefinedType including
-    // `GEOTECHNICAL_DRILLING_INVESTIGATION`. CPT (cone penetration
-    // test) doesn't map perfectly; we use the borehole entity with
-    // a custom ObjectType="ConePenetrationTest" plus a property-set
-    // carrying the measurement vectors. Strict IFC consumers can
-    // read the borehole as a generic geotechnical investigation;
-    // OGS-aware consumers see the full CPT payload.
-    for cpt in &file.cpts {
-        emit_cpt_entities(&mut data, cpt, &crs_ref);
-    }
-
-    // ─── IfcBorehole per BHR (opaque JSON) ──────────────────────
-    //
-    // The bores are stored as `serde_json::Value` (the frontend owns
-    // their schema). We surface their id + position as a real IFC
-    // borehole and carry the full original payload in a property-set
-    // so round-trip is lossless.
-    for (idx, bore) in file.bores.iter().enumerate() {
-        emit_bore_entities(&mut data, bore, idx);
-    }
-
-    // ─── GIS layers as IfcGeographicElement ─────────────────────
-    if let Some(gis) = &file.gis {
-        for layer in &gis.layers {
-            let lguid = ifc_guid(&format!("{GUID_NAMESPACE}:gislayer:{}", layer.id));
-            let lid = ref_id("gislayer", &layer.id);
-            data.push(json!({
-                "type": "IfcGeographicElement",
-                "id": lid.trim_start_matches('#'),
-                "GlobalId": lguid,
-                "Name": layer.label,
-                "Description": layer.attribution.clone().unwrap_or_default(),
-                "ObjectType": format!("GISLayer/{}", layer.group),
-                "PredefinedType": "USERDEFINED",
-                "ContainedInStructure": "#site",
-            }));
-            // Property-set with the layer's wire-format parameters.
-            let pset_id = ref_id("pset-gislayer", &layer.id);
-            let mut props = vec![
-                json_str_prop("Kind", &layer.kind),
-                json_str_prop("Url", &layer.url),
-                json_bool_prop("Enabled", layer.enabled),
-                json_num_prop("Opacity", layer.opacity as f64),
-            ];
-            if let Some(ln) = &layer.layer_name {
-                props.push(json_str_prop("LayerName", ln));
-            }
-            if let Some(st) = &layer.style {
-                props.push(json_str_prop("Style", st));
-            }
-            if let Some(mn) = layer.min_zoom {
-                props.push(json_num_prop("MinZoom", mn as f64));
-            }
-            if let Some(mx) = layer.max_zoom {
-                props.push(json_num_prop("MaxZoom", mx as f64));
-            }
-            data.push(json!({
-                "type": "IfcPropertySet",
-                "id": pset_id.trim_start_matches('#'),
-                "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:gislayer-pset:{}", layer.id)),
-                "Name": "OpenGeoStudio_GISLayer",
-                "HasProperties": props,
-            }));
-            data.push(json!({
-                "type": "IfcRelDefinesByProperties",
-                "id": format!("rel-{}", pset_id.trim_start_matches('#')),
-                "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:gislayer-rel:{}", layer.id)),
-                "RelatedObjects": [lid],
-                "RelatingPropertyDefinition": pset_id,
-            }));
-        }
-    }
-
-    // ─── Deliverable → IfcSheet + IfcAnnotation per element ─────
-    if let Some(deliv) = &file.deliverable {
-        let sheet_id = "#sheet-deliverable";
+    // Reference point for the map coordinates: the first CPT with a position.
+    if let (28992, Some(p)) = (file.crs.epsg, file.cpts.iter().find_map(|c| c.position)) {
+        let (lat, lon) = crate::coords::rd_to_wgs84(p.x_rd, p.y_rd);
+        let r8 = |v: f64| (v * 1e8).round() / 1e8;
+        let reference = path("reference-point");
         data.push(json!({
-            "type": "IfcSheet",
-            "id": sheet_id.trim_start_matches('#'),
-            "GlobalId": deliv.guid.clone(),
-            "Name": deliv.name,
-            "ObjectType": deliv.ifc_class,
-            "PredefinedType": "SHEET",
-            "ContainedInStructure": "#site",
+            "path": reference,
+            "attributes": {
+                "points::array": { "positions": [[0.0, 0.0, 0.0]] },
+                "usd::xformop": { "transform": [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]] },
+                "epsg28992": { "eastings": r3(p.x_rd), "northings": r3(p.y_rd) },
+                "epsg5709": { "height": 0.0 },
+                "epsg4326": { "latitude": r8(lat), "longitude": r8(lon) },
+            },
         }));
-        // Sheet metadata pset (paper, scale, orientation).
-        let sheet_pset_id = "#pset-sheet-deliverable";
-        data.push(json!({
-            "type": "IfcPropertySet",
-            "id": sheet_pset_id.trim_start_matches('#'),
-            "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:sheet-pset:{}", deliv.guid)),
-            "Name": "OpenGeoStudio_SheetMeta",
-            "HasProperties": [
-                json_str_prop("PaperSize", &deliv.paper_size),
-                json_str_prop("Orientation", &deliv.orientation),
-                json_num_prop("Scale", deliv.scale as f64),
-                json_num_prop("CrsEpsg", deliv.crs_epsg as f64),
-                json_num_prop("ViewCenterLat", deliv.view_center.lat),
-                json_num_prop("ViewCenterLon", deliv.view_center.lon),
-                json_num_prop("ViewCenterZoom", deliv.view_center.zoom),
-            ],
-        }));
-        data.push(json!({
-            "type": "IfcRelDefinesByProperties",
-            "id": "rel-pset-sheet-deliverable",
-            "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:sheet-rel:{}", deliv.guid)),
-            "RelatedObjects": [sheet_id],
-            "RelatingPropertyDefinition": sheet_pset_id,
-        }));
-        // One IfcAnnotation per drawing element.
-        for (idx, ann) in deliv.annotations.iter().enumerate() {
-            let ann_id = format!("#annotation-{idx}");
-            let ann_pred = annotation_predefined_type(&ann.ifc_class);
-            data.push(json!({
-                "type": "IfcAnnotation",
-                "id": ann_id.trim_start_matches('#'),
-                "GlobalId": ann.guid.clone(),
-                "Name": ann.name,
-                "ObjectType": ann.ifc_class,
-                "PredefinedType": ann_pred,
-                "ContainedInStructure": sheet_id,
-            }));
-            let ann_pset_id = format!("#pset-annotation-{idx}");
-            data.push(json!({
-                "type": "IfcPropertySet",
-                "id": ann_pset_id.trim_start_matches('#'),
-                "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:ann-pset:{}", ann.guid)),
-                "Name": "OpenGeoStudio_Annotation",
-                "HasProperties": [
-                    json_str_prop("IfcClass", &ann.ifc_class),
-                    json_raw_prop("Geometry", ann.geometry.clone()),
-                    json_raw_prop("Properties", ann.properties.clone()),
-                ],
-            }));
-            data.push(json!({
-                "type": "IfcRelDefinesByProperties",
-                "id": format!("rel-pset-annotation-{idx}"),
-                "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:ann-rel:{}", ann.guid)),
-                "RelatedObjects": [ann_id],
-                "RelatingPropertyDefinition": ann_pset_id,
-            }));
-        }
-        // Active layer ids — capture as a property-set on the sheet
-        // so the deliverable knows which GIS layers were visible.
-        if !deliv.active_layer_ids.is_empty() {
-            let ids: Vec<Value> = deliv
-                .active_layer_ids
-                .iter()
-                .map(|s| Value::String(s.clone()))
-                .collect();
-            data.push(json!({
-                "type": "IfcPropertySet",
-                "id": "pset-sheet-active-layers",
-                "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:sheet-active-layers:{}", deliv.guid)),
-                "Name": "OpenGeoStudio_ActiveLayers",
-                "HasProperties": [
-                    json_raw_prop("ActiveLayerIds", Value::Array(ids)),
-                ],
-            }));
-        }
+        in_site.insert("ReferencePoint".into(), reference);
     }
 
-    // ─── Title block → IfcDocumentInformation ───────────────────
+    for (i, cpt) in file.cpts.iter().enumerate() {
+        let (name, node) = cpt_node(path(&format!("cpt:{}", cpt.id)), i + 1, cpt);
+        add_child(&mut in_site, &format!("CPT_{name}"), node["path"].as_str().unwrap_or_default());
+        data.push(node);
+    }
+    // Borings are opaque here; their content is in the stored project.
+    for (i, bore) in file.bores.iter().enumerate() {
+        let id = bore.get("id").and_then(Value::as_str).map_or_else(|| format!("bore-{i}"), str::to_string);
+        let node = path(&format!("bore:{id}"));
+        add_child(&mut in_site, &format!("Bore_{id}"), &node);
+        data.push(json!({
+            "path": node,
+            "attributes": { "bsi::ifc::class": ifc_class("IfcBorehole"), "bsi::ifc::prop::Name": id },
+        }));
+    }
     if let Some(tb) = &file.title_block {
+        let doc = path("titleblock");
         data.push(json!({
-            "type": "IfcDocumentInformation",
-            "id": "doc-titleblock",
-            "Identification": "TitleBlock",
-            "Name": tb.project.clone(),
-            "Description": format!("{} — {}", tb.project_number, tb.drawing_number),
-            "Purpose": "TITLE_BLOCK",
-            "Revision": tb.version.clone(),
-            "DocumentOwner": tb.drawn_by.clone(),
-            "Editors": [tb.checked_by.clone()],
-            "CreationTime": tb.date.clone(),
-            "Scope": tb.scale.clone(),
-            "IntendedUse": tb.address.clone(),
+            "path": doc,
+            "attributes": { "openaec::document": filled(&[
+                ("title", &tb.project), ("label", &tb.drawing_number), ("revision", &tb.version),
+                ("changed", &tb.date), ("by", &tb.drawn_by), ("kind", "drawing"),
+            ]) },
         }));
+        in_site.insert("Drawing".into(), doc);
     }
-
-    // ─── Tekening (editor-state) → IfcAnnotation entities ───────
-    //
-    // The mutable editor state lives alongside the deliverable
-    // (which is the immutable snapshot). We emit each marker / raster
-    // / line as a real IfcAnnotation so they're inspectable by IFC
-    // tooling — the round-trip back to TekeningLayout happens via the
-    // embedded openGeoStudio block in the header (see below).
-    if let Some(tek) = &file.tekening {
-        for m in &tek.markers {
-            let aid = ref_id("marker", &m.id);
-            data.push(json!({
-                "type": "IfcAnnotation",
-                "id": aid.trim_start_matches('#'),
-                "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:marker:{}", m.id)),
-                "Name": m.id.clone(),
-                "ObjectType": format!("Marker/{}", m.kind),
-                "PredefinedType": "USERDEFINED",
-                "ContainedInStructure": "#site",
-            }));
-        }
-        for r in &tek.rasters {
-            let aid = ref_id("raster", &r.id);
-            data.push(json!({
-                "type": "IfcAnnotation",
-                "id": aid.trim_start_matches('#'),
-                "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:raster:{}", r.id)),
-                "Name": r.id.clone(),
-                "ObjectType": "Marker/Raster",
-                "PredefinedType": "USERDEFINED",
-                "ContainedInStructure": "#site",
-            }));
-        }
-        for ln in &tek.lines {
-            let aid = ref_id("line", &ln.id);
-            data.push(json!({
-                "type": "IfcAnnotation",
-                "id": aid.trim_start_matches('#'),
-                "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:line:{}", ln.id)),
-                "Name": ln.id.clone(),
-                "ObjectType": format!("Line/{}", ln.kind),
-                "PredefinedType": if ln.kind == "dimension" { "DIMENSION" } else { "USERDEFINED" },
-                "ContainedInStructure": "#site",
-            }));
-        }
-    }
-
-    // ─── Header (IFC4x3-style) + embedded openGeoStudio block ────
-    //
-    // The header has the standard IFC4x3 file-description shape so
-    // generic IFCX consumers can read it. The `openGeoStudio` key
-    // carries the full legacy `ProjectFile` payload (serde_json) so
-    // [`from_ifcx_json`] can reconstruct the rich struct losslessly
-    // without re-interpreting the IFC entities.
-    let legacy_payload = serde_json::to_value(file)
-        .map_err(|e| CptError::InvalidGef(format!("ifcgis legacy payload: {e}")))?;
-    let header = json!({
-        "fileDescription": ["ViewDefinition[GeotechnicalView]"],
-        "fileName": format!("{}.ifcgis", safe_filename(&file.project.title)),
-        "timeStamp": file.header.timestamp,
-        "author": [file.project.author.clone()],
-        "organization": ["OpenAEC Foundation"],
-        "preprocessorVersion": PREPROCESSOR_VERSION,
-        "originatingSystem": file.header.originating_system,
-        "authorization": "",
-        "schemaIdentifiers": [IFC_SCHEMA],
-        "metadata": {
-            "openGeoStudio": legacy_payload,
-        }
-    });
+    data.push(json!({
+        "path": site,
+        "children": in_site,
+        "attributes": { "bsi::ifc::class": ifc_class("IfcSite"), "bsi::ifc::prop::Name": "Site" },
+    }));
 
     let doc = json!({
-        "header": header,
+        "header": {
+            "id": format!("open-geotechniek-studio/{}@{}.ifcx", child_name(title), file.header.timestamp),
+            "ifcxVersion": "ifcx_alpha",
+            "dataVersion": "1.0.0",
+            "author": if info.author.is_empty() { &file.header.originating_system } else { &info.author },
+            "timestamp": file.header.timestamp,
+        },
+        "imports": [{ "uri": SCHEMA_IMPORT }],
+        "schemas": schemas_for(&data)?,
         "data": data,
     });
     serde_json::to_string_pretty(&doc)
         .map_err(|e| CptError::InvalidGef(format!("ifcgis ifcx serialize: {e}")))
 }
 
+/// Definitions for `schemas`: only used names that the release lacks.
+fn schemas_for(data: &[Value]) -> Result<Map<String, Value>, CptError> {
+    let all: Map<String, Value> = serde_json::from_str(SCHEMAS)
+        .map_err(|e| CptError::InvalidGef(format!("ifcx schemas: {e}")))?;
+    Ok(all
+        .into_iter()
+        .filter(|(name, _)| data.iter().any(|e| e.get("attributes").is_some_and(|a| a.get(name).is_some())))
+        .collect())
+}
+
+/// One CPT as `IfcBorehole` with its measurements; returns its display name too.
+fn cpt_node(path: String, number: usize, cpt: &Cpt) -> (String, Value) {
+    let file_name = cpt.metadata.source_file.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = file_name.rsplit_once('.').map_or(file_name, |(stem, _)| stem);
+    let name = if stem.is_empty() { cpt.id.clone() } else { stem.to_string() };
+
+    let mut attributes = Map::new();
+    attributes.insert("bsi::ifc::class".into(), ifc_class("IfcBorehole"));
+    attributes.insert("bsi::ifc::prop::Name".into(), json!(name));
+    if let Some(p) = cpt.position {
+        // Shared concept: RD position in millimetres.
+        attributes.insert("openaec::cpt".into(), json!({
+            "number": number, "sourceId": cpt.id, "x": (p.x_rd * 1000.0).round(), "y": (p.y_rd * 1000.0).round(),
+        }));
+    }
+    // Without a ground level the levels are unknown; then this concept stays out.
+    if let Some(ground) = cpt.metadata.ground_level_nap.or(cpt.position.and_then(|p| p.z_nap)) {
+        let date = cpt.metadata.date.map(|d| d.to_string()).unwrap_or_default();
+        let mut info = filled(&[
+            ("sourceFile", &cpt.metadata.source_file), ("date", &date), ("equipment", cpt.metadata.equipment.as_deref().unwrap_or_default()),
+        ]);
+        info["groundLevel"] = json!(r3(ground));
+        info["finalDepth"] = json!(r3(cpt.points.iter().map(|p| p.depth).fold(0.0, f64::max)));
+        info["pointCount"] = json!(cpt.points.len());
+        attributes.insert("openaec::geotechniek::cpt".into(), info);
+    }
+    let mut series = |key: &str, unit: &str, pick: fn(&crate::domain::MeasurementPoint) -> Option<f64>| {
+        let points: Vec<(f64, f64)> = cpt.points.iter()
+            .filter_map(|p| Some((p.depth, pick(p)?)))
+            .filter(|(d, v)| d.is_finite() && v.is_finite())
+            .collect();
+        if !points.is_empty() {
+            attributes.insert(format!("openaec::geotechniek::cpt::{key}"), json!({
+                "unit": unit,
+                "depth": points.iter().map(|p| r3(p.0)).collect::<Vec<_>>(),
+                "value": points.iter().map(|p| (p.1 * 1e4).round() / 1e4).collect::<Vec<_>>(),
+            }));
+        }
+    };
+    series("qc", "MPa", |p| p.qc);
+    series("fs", "MPa", |p| p.fs);
+    series("rf", "%", |p| p.rf);
+    series("u2", "MPa", |p| p.u2);
+    (name, json!({ "path": path, "attributes": attributes }))
+}
+
 /// Inverse of [`to_ifcx_json`]: parse an IFCX JSON string back into a
 /// [`ProjectFile`].
 ///
-/// **Lossless path**: when the IFCX document was produced by us, the
-/// header carries an embedded `metadata.openGeoStudio` block that *is*
-/// the legacy `ProjectFile` payload. We deserialise that directly.
+/// **Lossless path**: a file of our own holds the complete project (see
+/// [`embedded_project`]). We deserialise that directly.
 ///
 /// **Lossy path** (third-party IFCX input): if the embedded block is
 /// missing, we reconstruct what we can from the IFC entities —
@@ -1018,12 +820,8 @@ pub fn from_ifcx_json(text: &str) -> Result<ProjectFile, CptError> {
     let raw: Value = serde_json::from_str(text)
         .map_err(|e| CptError::InvalidGef(format!("ifcx parse: {e}")))?;
 
-    // Fast path — our own writer embeds the legacy struct verbatim.
-    if let Some(embedded) = raw
-        .get("header")
-        .and_then(|h| h.get("metadata"))
-        .and_then(|m| m.get("openGeoStudio"))
-    {
+    // Fast path — our own writer stores the complete project.
+    if let Some(embedded) = embedded_project(&raw) {
         let mut file: ProjectFile = serde_json::from_value(embedded.clone())
             .map_err(|e| CptError::InvalidGef(format!("ifcx embedded payload: {e}")))?;
         // Preserve the IFCX schema marker on the header so downstream
@@ -1109,315 +907,6 @@ fn reconstruct_from_entities(raw: &Value, data: &[Value]) -> Result<ProjectFile,
     })
 }
 
-/// Emit the IFC entities for one CPT: IfcBorehole + IfcLocalPlacement
-/// + IfcCartesianPoint + IfcPropertySet (with the measurement vectors).
-fn emit_cpt_entities(data: &mut Vec<Value>, cpt: &Cpt, crs_ref: &str) {
-    let (x, y, z) = cpt
-        .position
-        .map(|p| (p.x_rd, p.y_rd, p.z_nap.unwrap_or(0.0)))
-        .unwrap_or((0.0, 0.0, 0.0));
-    let point_id = ref_id("point", &cpt.id);
-    let placement_id = ref_id("placement", &cpt.id);
-    let bh_id = ref_id("cpt", &cpt.id);
-    let bh_guid = ifc_guid(&format!("{GUID_NAMESPACE}:cpt:{}", cpt.id));
-
-    data.push(json!({
-        "type": "IfcCartesianPoint",
-        "id": point_id.trim_start_matches('#'),
-        "Coordinates": [x, y, z],
-    }));
-    data.push(json!({
-        "type": "IfcLocalPlacement",
-        "id": placement_id.trim_start_matches('#'),
-        "RelativePlacement": point_id,
-    }));
-    // IfcBorehole — IFC4x3 doesn't have a CPT-specific PredefinedType,
-    // so we use the generic geotechnical investigation enum and tag the
-    // ObjectType so OGS-aware readers know it's a CPT.
-    data.push(json!({
-        "type": "IfcBorehole",
-        "id": bh_id.trim_start_matches('#'),
-        "GlobalId": bh_guid,
-        "Name": cpt.id,
-        "Description": format!("CPT — {} measurement points", cpt.points.len()),
-        "ObjectType": "ConePenetrationTest",
-        "PredefinedType": "GEOTECHNICAL_DRILLING_INVESTIGATION",
-        "ObjectPlacement": placement_id,
-        "ProjectedCRS": crs_ref,
-        "ContainedInStructure": "#site",
-    }));
-
-    // ─── Measurement vectors as IfcPropertySet/IfcPropertyTableValue ─
-    let depths: Vec<Value> = cpt.points.iter().map(|p| json!(p.depth)).collect();
-    let qcs: Vec<Value> = cpt
-        .points
-        .iter()
-        .map(|p| match p.qc {
-            Some(v) => json!(v),
-            None => Value::Null,
-        })
-        .collect();
-    let fss: Vec<Value> = cpt
-        .points
-        .iter()
-        .map(|p| match p.fs {
-            Some(v) => json!(v),
-            None => Value::Null,
-        })
-        .collect();
-    let rfs: Vec<Value> = cpt
-        .points
-        .iter()
-        .map(|p| match p.rf {
-            Some(v) => json!(v),
-            None => Value::Null,
-        })
-        .collect();
-    let u2s: Vec<Value> = cpt
-        .points
-        .iter()
-        .map(|p| match p.u2 {
-            Some(v) => json!(v),
-            None => Value::Null,
-        })
-        .collect();
-
-    let pset_id = ref_id("pset-cpt", &cpt.id);
-    data.push(json!({
-        "type": "IfcPropertySet",
-        "id": pset_id.trim_start_matches('#'),
-        "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:cpt-pset:{}", cpt.id)),
-        "Name": "OpenGeoStudio_CptMeasurements",
-        "HasProperties": [
-            json!({
-                "type": "IfcPropertyTableValue",
-                "Name": "MeasurementCurve",
-                "DefiningValues": depths,
-                "DefinedValues": qcs,
-                "DefiningUnit": "#unit-length",
-                "DefinedUnit": "#unit-pressure",
-                "Expression": "qc(depth)",
-            }),
-            json!({
-                "type": "IfcPropertyListValue",
-                "Name": "FrictionSleeve_Fs",
-                "ListValues": fss,
-                "Unit": "#unit-pressure",
-            }),
-            json!({
-                "type": "IfcPropertyListValue",
-                "Name": "FrictionRatio_Rf",
-                "ListValues": rfs,
-            }),
-            json!({
-                "type": "IfcPropertyListValue",
-                "Name": "PorePressure_U2",
-                "ListValues": u2s,
-                "Unit": "#unit-pressure",
-            }),
-        ],
-    }));
-    data.push(json!({
-        "type": "IfcRelDefinesByProperties",
-        "id": format!("rel-{}", pset_id.trim_start_matches('#')),
-        "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:cpt-rel:{}", cpt.id)),
-        "RelatedObjects": [bh_id],
-        "RelatingPropertyDefinition": pset_id,
-    }));
-
-    // Per-CPT metadata pset (source file, equipment, ground level).
-    let meta_pset_id = ref_id("pset-cpt-meta", &cpt.id);
-    let mut meta_props: Vec<Value> = Vec::new();
-    meta_props.push(json_str_prop("SourceFile", &cpt.metadata.source_file));
-    if let Some(eq) = &cpt.metadata.equipment {
-        meta_props.push(json_str_prop("Equipment", eq));
-    }
-    if let Some(gl) = cpt.metadata.ground_level_nap {
-        meta_props.push(json_num_prop("GroundLevelNAP", gl));
-    }
-    if let Some(d) = cpt.metadata.date {
-        meta_props.push(json_str_prop("MeasurementDate", &d.to_string()));
-    }
-    if let Some(pn) = &cpt.metadata.project_name {
-        meta_props.push(json_str_prop("ProjectName", pn));
-    }
-    if let Some(pnr) = &cpt.metadata.project_number {
-        meta_props.push(json_str_prop("ProjectNumber", pnr));
-    }
-    data.push(json!({
-        "type": "IfcPropertySet",
-        "id": meta_pset_id.trim_start_matches('#'),
-        "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:cpt-meta-pset:{}", cpt.id)),
-        "Name": "OpenGeoStudio_CptMetadata",
-        "HasProperties": meta_props,
-    }));
-    data.push(json!({
-        "type": "IfcRelDefinesByProperties",
-        "id": format!("rel-{}", meta_pset_id.trim_start_matches('#')),
-        "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:cpt-meta-rel:{}", cpt.id)),
-        "RelatedObjects": [bh_id],
-        "RelatingPropertyDefinition": meta_pset_id,
-    }));
-}
-
-/// Emit IFC entities for a single Bore — the bore is opaque JSON, so
-/// we surface its id/coordinates if we can spot them and embed the
-/// original payload in a property-set.
-fn emit_bore_entities(data: &mut Vec<Value>, bore: &Value, idx: usize) {
-    let bore_id = bore
-        .get("id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("bore-{idx}"));
-    let bh_id = ref_id("bore", &bore_id);
-    let bh_guid = ifc_guid(&format!("{GUID_NAMESPACE}:bore:{}", bore_id));
-
-    data.push(json!({
-        "type": "IfcBorehole",
-        "id": bh_id.trim_start_matches('#'),
-        "GlobalId": bh_guid,
-        "Name": bore_id,
-        "Description": "BHR-XML drilling investigation",
-        "ObjectType": "Borehole",
-        "PredefinedType": "GEOTECHNICAL_DRILLING_INVESTIGATION",
-        "ContainedInStructure": "#site",
-    }));
-    let pset_id = ref_id("pset-bore", &bore_id);
-    data.push(json!({
-        "type": "IfcPropertySet",
-        "id": pset_id.trim_start_matches('#'),
-        "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:bore-pset:{}", bore_id)),
-        "Name": "OpenGeoStudio_BorePayload",
-        "HasProperties": [json_raw_prop("Payload", bore.clone())],
-    }));
-    data.push(json!({
-        "type": "IfcRelDefinesByProperties",
-        "id": format!("rel-{}", pset_id.trim_start_matches('#')),
-        "GlobalId": ifc_guid(&format!("{GUID_NAMESPACE}:bore-rel:{}", bore_id)),
-        "RelatedObjects": [bh_id],
-        "RelatingPropertyDefinition": pset_id,
-    }));
-}
-
-/// Map our annotation-class strings to IFC4x3 `PredefinedType` values.
-fn annotation_predefined_type(ifc_class: &str) -> &'static str {
-    if ifc_class.ends_with("/Dimension") {
-        "DIMENSION"
-    } else if ifc_class.ends_with("/Line") {
-        "USERDEFINED"
-    } else if ifc_class.ends_with("/Overlay") {
-        "USERDEFINED"
-    } else {
-        "USERDEFINED"
-    }
-}
-
-/// Build a single-value `IfcPropertySingleValue` of type IfcLabel.
-fn json_str_prop(name: &str, value: &str) -> Value {
-    json!({
-        "type": "IfcPropertySingleValue",
-        "Name": name,
-        "NominalValue": {
-            "type": "IfcLabel",
-            "value": value,
-        }
-    })
-}
-
-fn json_num_prop(name: &str, value: f64) -> Value {
-    json!({
-        "type": "IfcPropertySingleValue",
-        "Name": name,
-        "NominalValue": {
-            "type": "IfcReal",
-            "value": value,
-        }
-    })
-}
-
-fn json_bool_prop(name: &str, value: bool) -> Value {
-    json!({
-        "type": "IfcPropertySingleValue",
-        "Name": name,
-        "NominalValue": {
-            "type": "IfcBoolean",
-            "value": value,
-        }
-    })
-}
-
-/// Open-typed property that carries arbitrary JSON (geometry,
-/// nested object). Not strictly IFC-spec but lets us round-trip the
-/// rich payload without inventing dozens of IfcPropertyValue subtypes.
-fn json_raw_prop(name: &str, value: Value) -> Value {
-    let mut m = Map::new();
-    m.insert("type".into(), Value::String("IfcPropertyReferenceValue".into()));
-    m.insert("Name".into(), Value::String(name.into()));
-    m.insert("PropertyReference".into(), value);
-    Value::Object(m)
-}
-
-fn safe_filename(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-/// Convert decimal degrees → IFC's `[deg, min, sec, microsec]` tuple
-/// (signed degrees, unsigned sub-parts; matches IfcCompoundPlaneAngleMeasure).
-fn decimal_degrees_to_dms(deg: f64) -> Vec<i64> {
-    let sign = if deg < 0.0 { -1.0 } else { 1.0 };
-    let abs = deg.abs();
-    let d = abs.trunc();
-    let m_full = (abs - d) * 60.0;
-    let m = m_full.trunc();
-    let s_full = (m_full - m) * 60.0;
-    let s = s_full.trunc();
-    let micro = ((s_full - s) * 1_000_000.0).round();
-    vec![
-        (sign * d) as i64,
-        m as i64,
-        s as i64,
-        micro as i64,
-    ]
-}
-
-/// Generate a 22-char base64-encoded IFC GlobalId from a deterministic
-/// seed (project title, cpt id, …). Reproducible saves: identical input
-/// → identical GUIDs across runs.
-///
-/// We don't depend on the `uuid` crate (cpt-core stays slim); instead
-/// we hash the seed twice with the std-lib `DefaultHasher` to produce
-/// 16 bytes, then base64-encode (URL-safe, no padding) for the 22 chars.
-pub(crate) fn ifc_guid(seed: &str) -> String {
-    use base64::Engine;
-    use std::hash::{Hash, Hasher};
-
-    let mut h1 = std::collections::hash_map::DefaultHasher::new();
-    seed.hash(&mut h1);
-    let v1 = h1.finish();
-
-    let mut h2 = std::collections::hash_map::DefaultHasher::new();
-    "salt".hash(&mut h2);
-    seed.hash(&mut h2);
-    let v2 = h2.finish();
-
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&v1.to_le_bytes());
-    bytes[8..].copy_from_slice(&v2.to_le_bytes());
-
-    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-    // URL_SAFE_NO_PAD on 16 bytes gives 22 chars exactly. Defensive
-    // truncate in case the base64 crate's behaviour changes.
-    encoded.chars().take(22).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1449,19 +938,11 @@ mod tests {
 
     #[test]
     fn round_trip_empty_project() {
-        // `save()` writes IFCX (IFC5 alpha) now — the wire-format moved
-        // from the rich `ifcgis-0.3` struct to a real IFC4X3-style
-        // header + data array. Verify the output is IFCX-shaped and
-        // that `load()` can sniff it back into a ProjectFile.
+        // `save()` writes IFCX; `load()` must recognise it.
         let json = save(sample_project(), vec![]).unwrap();
-        assert!(
-            json.contains("\"schemaIdentifiers\""),
-            "expected IFCX header in output, got: {json}"
-        );
-        assert!(
-            json.contains("\"IFC4X3_ADD2\""),
-            "expected IFC4X3 schema id, got: {json}"
-        );
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["header"]["ifcxVersion"], "ifcx_alpha");
+        assert_eq!(v["imports"][0]["uri"], SCHEMA_IMPORT);
         let back = load(&json).unwrap();
         assert_eq!(back.project.title, "Test project");
         assert_eq!(back.cpts.len(), 0);
@@ -1753,40 +1234,89 @@ mod tests {
         assert_eq!(back.crs.epsg, 28992);
     }
 
-    /// (2) Output contains an `IfcProject` entity with the right Name —
-    ///     proves the IFC mapping actually emitted the project entity.
+    /// All attributes of the node with this IFC class and name.
+    fn node<'a>(v: &'a Value, class: &str, name: &str) -> &'a Value {
+        v["data"].as_array().unwrap().iter()
+            .find(|e| e["attributes"]["bsi::ifc::class"]["code"] == class && e["attributes"]["bsi::ifc::prop::Name"] == name)
+            .unwrap_or_else(|| panic!("no {class} {name}"))
+    }
+
+    /// (2) The project node carries the shared project data and the full project.
     #[test]
-    fn to_ifcx_includes_ifc_project_entity() {
+    fn to_ifcx_writes_shared_project_names() {
         let file = full_project_file();
-        let ifcx = to_ifcx_json(&file).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&ifcx).unwrap();
-        let data = v.get("data").and_then(|d| d.as_array()).expect("data array");
-        let project_ent = data
-            .iter()
-            .find(|e| e.get("type").and_then(|t| t.as_str()) == Some("IfcProject"))
-            .expect("IfcProject entity should exist");
-        assert_eq!(
-            project_ent.get("Name").and_then(|n| n.as_str()),
-            Some("Test project"),
-        );
-        // GlobalId is the 22-char IFC GUID.
-        let gid = project_ent
-            .get("GlobalId")
-            .and_then(|g| g.as_str())
-            .expect("GlobalId present");
-        assert_eq!(gid.len(), 22, "IFC GlobalId must be 22 chars, got {}: {}", gid.len(), gid);
-        // Deterministic — same seed → same GUID.
-        assert_eq!(
-            gid,
-            ifc_guid(&format!("{GUID_NAMESPACE}:project:{}", file.project.title)),
-        );
-        // RepresentationContexts cross-references look right.
-        let ctxs = project_ent
-            .get("RepresentationContexts")
-            .and_then(|c| c.as_array())
-            .expect("RepresentationContexts");
-        assert!(ctxs.iter().any(|c| c.as_str() == Some("#ctx-3d")));
-        assert!(ctxs.iter().any(|c| c.as_str() == Some("#ctx-2d")));
+        let v: Value = serde_json::from_str(&to_ifcx_json(&file).unwrap()).unwrap();
+        let project = &node(&v, "IfcProject", "Test project")["attributes"];
+        assert_eq!(project["openaec::project::metadata"]["number"], "2026-001");
+        assert_eq!(project["openaec::project::metadata"]["client"], "ACME bv");
+        assert_eq!(project["openaec::geotechniek::project"], json!({ "location": "Amsterdam", "date": "2026-05-15" }));
+        assert_eq!(project[PROJECT_FILE]["format"], SCHEMA_VERSION);
+        assert_eq!(project[PROJECT_FILE]["content"], serde_json::to_value(&file).unwrap());
+    }
+
+    #[test]
+    fn to_ifcx_writes_cpt_measurements() {
+        let file = full_project_file();
+        let v: Value = serde_json::from_str(&to_ifcx_json(&file).unwrap()).unwrap();
+        let cpt = &node(&v, "IfcBorehole", "S01")["attributes"];
+        assert_eq!(cpt["openaec::cpt"]["sourceId"], "S01");
+        assert_eq!(cpt["openaec::cpt"]["x"], 100_000_000.0);
+        assert_eq!(cpt["openaec::geotechniek::cpt"]["groundLevel"], 2.5);
+        assert_eq!(cpt["openaec::geotechniek::cpt::qc"], json!({ "unit": "MPa", "depth": [0.02, 0.04], "value": [1.5, 1.6] }));
+        assert!(cpt.get("openaec::geotechniek::cpt::u2").is_none(), "an empty series stays out");
+    }
+
+    /// Every own name has a definition, every child exists and paths are unique.
+    #[test]
+    fn to_ifcx_is_a_closed_document() {
+        let v: Value = serde_json::from_str(&to_ifcx_json(&full_project_file()).unwrap()).unwrap();
+        let data = v["data"].as_array().unwrap();
+        let paths: std::collections::HashSet<&str> = data.iter().map(|e| e["path"].as_str().unwrap()).collect();
+        assert_eq!(paths.len(), data.len());
+        for e in data {
+            assert!(e.get("type").is_none());
+            for child in e["children"].as_object().into_iter().flat_map(|c| c.values()) {
+                assert!(paths.contains(child.as_str().unwrap()), "missing child {child}");
+            }
+            for name in e["attributes"].as_object().into_iter().flat_map(|a| a.keys()) {
+                if name.starts_with("openaec::geotechniek::") || name.starts_with("epsg") {
+                    assert!(v["schemas"].get(name).is_some(), "no definition for {name}");
+                }
+            }
+        }
+    }
+
+    /// The paths match the IFCX export of the app (`stableUuid` there).
+    #[test]
+    fn stable_uuid_matches_the_app() {
+        assert_eq!(stable_uuid("ogs:Test:1:project"), "83512062-8bc0-81ca-9812-36720f79b65a");
+        assert_eq!(stable_uuid("ogs:Caf\u{e9} \u{1f3d7}:1:cpt:S01"), "2a2dd53c-d111-82a4-bcb7-e72c151f6b54");
+    }
+
+    /// Files from before the shared names keep the project in the header.
+    #[test]
+    fn loads_ifcx_with_the_project_in_the_header() {
+        let file = full_project_file();
+        let old = json!({
+            "header": { "schemaIdentifiers": ["IFC4X3_ADD2"], "metadata": { "openGeoStudio": file } },
+            "data": [{ "type": "IfcProject", "id": "#project", "Name": "Test project" }],
+        });
+        let back = load(&old.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&file).unwrap());
+    }
+
+    #[test]
+    fn new_files_round_trip_completely() {
+        let file = full_project_file();
+        let back = load(&to_ifcx_json(&file).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&file).unwrap());
+    }
+
+    #[test]
+    fn stored_project_can_be_replaced() {
+        let mut v: Value = serde_json::from_str(&to_ifcx_json(&full_project_file()).unwrap()).unwrap();
+        *embedded_project_mut(&mut v).unwrap() = json!({ "future": 1 });
+        assert_eq!(embedded_project(&v).unwrap(), &json!({ "future": 1 }));
     }
 
     /// (3) Legacy `ifcgis-0.3` files still load — confirms the
@@ -1826,72 +1356,5 @@ mod tests {
         assert_eq!(back.crs.epsg, 28992);
         assert!(back.gis.is_some(), "gis section should be parsed");
         assert!(back.deliverable.is_none());
-    }
-
-    /// (4) Output has a `data` array containing multiple entities
-    ///     (project, owner-history, units, site, contexts, …).
-    #[test]
-    fn to_ifcx_includes_data_array() {
-        let file = full_project_file();
-        let ifcx = to_ifcx_json(&file).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&ifcx).unwrap();
-        let data = v.get("data").and_then(|d| d.as_array()).expect("data array");
-        // Spot-check that core infrastructure entities are present.
-        let types: std::collections::BTreeSet<&str> = data
-            .iter()
-            .filter_map(|e| e.get("type").and_then(|t| t.as_str()))
-            .collect();
-        for required in [
-            "IfcProject",
-            "IfcSite",
-            "IfcOwnerHistory",
-            "IfcUnitAssignment",
-            "IfcSIUnit",
-            "IfcGeometricRepresentationContext",
-            "IfcProjectedCRS",
-            "IfcMapConversion",
-            "IfcPostalAddress",
-            "IfcBorehole",
-            "IfcPropertySet",
-        ] {
-            assert!(
-                types.contains(required),
-                "expected IFC entity '{required}' in data array; got types: {types:?}",
-            );
-        }
-        // The data array should have well over 10 entries with all
-        // the CPTs/bores/layers/sheet/annotations emitted.
-        assert!(
-            data.len() >= 10,
-            "expected at least 10 entities in data, got {}",
-            data.len(),
-        );
-        // Round-trip via load() picks the IFCX route and recovers
-        // everything (CPTs, bores, GIS, deliverable, title-block).
-        let back = load(&ifcx).expect("load() should accept IFCX output");
-        assert_eq!(back.cpts.len(), 2);
-        assert_eq!(back.cpts[0].id, "S01");
-        assert_eq!(back.bores.len(), 1);
-        assert!(back.gis.is_some());
-        assert!(back.deliverable.is_some());
-        assert!(back.title_block.is_some());
-    }
-
-    /// Sanity-check on the GUID generator: deterministic + 22 chars.
-    #[test]
-    fn ifc_guid_is_22_chars_and_deterministic() {
-        let a = ifc_guid("ogs:project:Test");
-        let b = ifc_guid("ogs:project:Test");
-        let c = ifc_guid("ogs:project:Other");
-        assert_eq!(a.len(), 22);
-        assert_eq!(a, b, "same seed should give same GUID");
-        assert_ne!(a, c, "different seeds should give different GUIDs");
-        // URL-safe base64 alphabet only (no padding chars).
-        for ch in a.chars() {
-            assert!(
-                ch.is_ascii_alphanumeric() || ch == '-' || ch == '_',
-                "unexpected char '{ch}' in GUID {a}",
-            );
-        }
     }
 }
